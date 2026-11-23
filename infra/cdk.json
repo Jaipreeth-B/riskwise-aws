@@ -1,0 +1,11 @@
+{
+  "app": "python app.py",
+  "context": {
+    "llmProvider": "bedrock",
+    "bedrockModelId": "us.amazon.nova-pro-v1:0",
+    "embeddingsProvider": "bedrock",
+    "newsProvider": "gdelt",
+    "rescanSchedule": "cron(0 */6 * * ? *)",
+    "alertEmail": ""
+  }
+}

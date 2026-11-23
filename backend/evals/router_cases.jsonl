@@ -1,0 +1,16 @@
+{"query": "hi there", "intent": "general"}
+{"query": "what can you do?", "intent": "general"}
+{"query": "Which deliveries are delayed on PRJ-1001?", "intent": "schedule"}
+{"query": "show me the ETA for the transformer", "intent": "schedule"}
+{"query": "is anything overdue?", "intent": "schedule"}
+{"query": "what is the lead time variance for the coating line", "intent": "schedule"}
+{"query": "What's the political and tariff risk for PRJ-1002?", "intent": "full"}
+{"query": "are there any sanctions affecting our Chinese suppliers", "intent": "full"}
+{"query": "could a port strike in Korea hit us", "intent": "full"}
+{"query": "Generate a full risk report", "intent": "full"}
+{"query": "export the risk assessment as a docx", "intent": "full"}
+{"query": "overall exposure across all projects", "intent": "full"}
+{"query": "what did we find about port congestion before?", "intent": "general"}
+{"query": "show me the history of South Korea assessments", "intent": "general"}
+{"query": "translate the metal warehouse details", "intent": "general"}
+{"query": "thanks, that's helpful", "intent": "general"}

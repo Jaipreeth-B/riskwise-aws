@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+.pytest_cache/
+var/
+.env
+*.docx
+node_modules/
+frontend/.next/
+frontend/out/
+frontend/next-env.d.ts
+frontend/tsconfig.tsbuildinfo
+infra/cdk.out/
