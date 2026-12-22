@@ -123,8 +123,9 @@ docker compose up --build
 
 ## Deploy to AWS
 
-Prerequisites: AWS credentials, Docker running, Node 18+, and **Bedrock model access** for
-`us.amazon.nova-pro-v1:0` and `amazon.titan-embed-text-v2:0` in your region (Bedrock console → Model access).
+Prerequisites: Docker running, Node 18+, and short-lived AWS credentials from `aws login` (AWS CLI 2.32+; no access
+keys to store). For local Bedrock calls, boto3 also needs `pip install "botocore[crt]"` to read that login. Amazon's own
+Bedrock models (`us.amazon.nova-pro-v1:0`, `amazon.titan-embed-text-v2:0`) need no access request in commercial regions.
 
 ```powershell
 cd frontend
