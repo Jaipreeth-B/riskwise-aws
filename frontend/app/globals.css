@@ -159,3 +159,11 @@ td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
 .report-row { display: flex; gap: 16px; align-items: flex-start; justify-content: space-between; }
 .report-item + .report-item { border-top: 1px solid var(--border); padding-top: 12px; margin-top: 12px; }
 .counts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+
+.nav-user { display: flex; align-items: center; gap: 10px; font-size: 12px; min-width: 0; }
+.nav-user > span { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nav-user .btn { padding: 4px 10px; flex: none; }
+.signin { min-height: 100vh; display: grid; place-items: center; }
+.signin .card { width: min(380px, 100%); padding: 28px; display: grid; gap: 14px; }
+.signin h1, .signin p { margin: 0; }
+.signin .btn { justify-content: center; }

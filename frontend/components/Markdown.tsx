@@ -10,6 +10,7 @@ export default function Markdown({ children }: { children: string }) {
   return (
     <ReactMarkdown
       remarkPlugins={[remarkGfm]}
+      disallowedElements={["img"]} // answers never need images, and a remote one would leak that it was viewed
       components={{
         a: ({ href, children: text }) => {
           const target = href?.startsWith("/api/") ? apiUrl(href) : href;

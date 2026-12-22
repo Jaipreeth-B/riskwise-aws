@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import Settings
 from .llm import LLMClient, get_llm
-from .storage.db import init_db, make_engine
+from .storage.db import connect_db, init_db, make_engine
 from .storage.memory import MemoryStore, make_embedder
 from .storage.reports import ReportStore, make_report_store
 from .tools.news import NewsProvider, get_news_provider
@@ -28,7 +28,8 @@ class Deps:
 
 
 def build_deps(settings: Settings) -> Deps:
-    session_factory = init_db(make_engine(settings.database_url))
+    engine = make_engine(settings.database_url)
+    session_factory = init_db(engine) if settings.db_manage_schema else connect_db(engine)
     return Deps(
         llm=get_llm(settings),
         news=get_news_provider(settings),

@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "17 5 * * 1" # weekly, so new advisories surface even when nobody is pushing
+
+permissions:
+  contents: read
 
 jobs:
   backend:
@@ -17,8 +22,8 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - run: pip install -r requirements.txt
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
       - name: Unit, graph and API tests
         run: python -m pytest -q
       - name: Agent evals (deterministic mode)
@@ -48,8 +53,8 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - run: pip install -r requirements.txt
+          cache-dependency-path: backend/requirements-dev.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
       - run: python -m pytest -q
 
   frontend:
@@ -81,6 +86,45 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - run: pip install -r requirements.txt
+      - run: pip install --require-hashes -r requirements-dev.txt
+      - name: Security properties of the template
+        run: python -m pytest -q
       - name: Synthesize CloudFormation (no AWS credentials needed)
         run: python app.py
+
+  image:
+    # The container has to work the way ECS runs it: unprivileged, with a read-only filesystem.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t riskwise-api backend
+      - name: Smoke test
+        run: |
+          docker run -d --name api --read-only --tmpfs /srv/var -p 8080:8080 riskwise-api
+          curl --fail --silent --retry 20 --retry-all-errors --retry-delay 1 http://localhost:8080/api/health
+          curl --fail --silent -X POST http://localhost:8080/api/scan | head -c 300
+          test "$(docker exec api id -u)" != 0
+          docker exec api test -s /etc/ssl/rds-ca.pem
+      - if: failure()
+        run: docker logs api
+
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pip install pip-audit==2.* bandit==1.*
+      - name: Known vulnerabilities in Python packages
+        run: |
+          pip-audit --require-hashes --disable-pip -r backend/requirements-dev.txt
+          pip-audit --require-hashes --disable-pip -r infra/requirements-dev.txt
+      - name: Known vulnerabilities in npm packages
+        working-directory: frontend
+        run: npm audit --audit-level=moderate
+      - name: Static analysis
+        run: bandit -q -r backend/app infra/riskwise_stack.py --severity-level medium

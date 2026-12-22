@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import Markdown from "@/components/Markdown";
-import { wsUrl, type WsEvent } from "@/lib/api";
+import { api, wsUrl, type WsEvent } from "@/lib/api";
 
 type Message = { role: "user" | "assistant"; content: string };
 type StepState = "idle" | "active" | "done" | "skipped";
@@ -49,7 +49,14 @@ export default function ChatPage() {
       ws.onopen = () => resolve(ws);
       ws.onerror = () => reject(new Error("WebSocket connection failed"));
       ws.onclose = () => {
-        if (socket.current === ws) socket.current = null;
+        if (socket.current !== ws) return;
+        socket.current = null;
+        // The server closes the socket when the session ends, so don't leave a question hanging.
+        setBusy((waiting) => {
+          if (waiting) setError("The connection closed before the answer arrived. Please try again.");
+          return false;
+        });
+        api.me().catch(() => undefined); // a 401 brings up the sign-in screen
       };
       ws.onmessage = (e) => handleEvent(JSON.parse(e.data) as WsEvent);
       socket.current = ws;

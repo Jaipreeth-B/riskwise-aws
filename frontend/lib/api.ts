@@ -112,9 +112,19 @@ export function docxUrl(reportId: string): string {
   return apiUrl(`/api/reports/${reportId}/docx`);
 }
 
+/** Fired whenever the API answers 401. AuthGate then shows the sign-in screen. */
+export const SIGNED_OUT = "riskwise:signed-out";
+
+export interface Me {
+  email: string;
+  auth: boolean;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(apiUrl(path), { ...init, headers: { "Content-Type": "application/json", ...init?.headers } });
+  // "include" sends the session cookie in development too, where the API is on another port.
+  const res = await fetch(apiUrl(path), { ...init, credentials: "include", headers: { "Content-Type": "application/json", ...init?.headers } });
   if (!res.ok) {
+    if (res.status === 401) window.dispatchEvent(new Event(SIGNED_OUT));
     const err = new Error(`${res.status} ${res.statusText}`) as Error & { status: number };
     err.status = res.status;
     throw err;
@@ -127,5 +137,7 @@ export const api = {
   scan: () => request<{ report: Report; escalations: { id: string; from: string | null; to: string }[] }>("/api/scan", { method: "POST" }),
   reports: () => request<ReportSummary[]>("/api/reports?limit=50"),
   report: (id: string) => request<Report>(`/api/reports/${id}`),
-  health: () => request<{ status: string; llm: string; news: string; embeddings: string }>("/api/health"),
+  status: () => request<{ llm: string; news: string; embeddings: string }>("/api/status"),
+  me: () => request<Me>("/api/auth/me"),
+  logout: () => request<{ logout_url: string | null }>("/api/auth/logout", { method: "POST" }),
 };

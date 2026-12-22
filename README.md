@@ -23,9 +23,9 @@ doesn't replace their judgment.
 ## Architecture
 
 ```
-                         CloudFront (HTTPS)
+                    AWS WAF ─► CloudFront (HTTPS)       Cognito (sign-in, MFA)
                  ┌───────────┴─────────────┐
-          /*  →  S3: Next.js dashboard      /api/*  →  ALB (only accepts CloudFront's secret header)
+          /*  →  S3: Next.js dashboard      /api/*  →  ALB (CloudFront address ranges + secret header only)
                                                          │
                                             ECS Fargate: FastAPI + LangGraph
                                                          │
@@ -91,6 +91,24 @@ deployment artifact, and also avoids the NAT gateway a VPC Lambda would need to 
 * **Evals** (`backend/evals/`): router accuracy over labelled queries, political-agent likelihood bands and
   citation precision/recall, and an optional **LLM-as-judge** faithfulness check (`--judge`). CI gates on thresholds.
 
+## Security
+
+| Layer | What it does |
+|---|---|
+| **Sign-in** (`backend/app/auth.py`) | Cognito user pool, invite-only, authenticator-app MFA. The API runs the OAuth code + PKCE flow and keeps the token in an `HttpOnly`, `Secure`, `SameSite=Lax` cookie, so page scripts never see it. Sessions last 4 hours |
+| **Access control** | Every route except health and sign-in needs a session, checked on the router so a new route can't be left open. Chat history is stored per user. API docs are off in AWS |
+| **Cross-site requests** | Writes and WebSocket handshakes from any other origin are refused |
+| **Abuse and cost** | WAF: per-IP rate limits and AWS managed rules. API: 10 chats a minute, 200 a day and 6 scans an hour per user |
+| **Network** | The load balancer admits only CloudFront's address ranges plus a secret header. The database sits in isolated subnets, and its TLS certificate is verified |
+| **Database** | The API uses a login that can read and add rows, nothing else. The owner's password reaches only a short-lived migration container (`app/jobs/migrate.py`) |
+| **Permissions** | Bedrock calls are limited to the chat and embedding models in use. The API can't publish alerts, and the rescan job can't read reports or sessions |
+| **Prompt injection** (`backend/app/safety.py`) | News headlines are treated as hostile: instruction-like ones are dropped, the rest are marked as data in the prompt, and links, images and HTML are stripped from what the model writes |
+| **Browser** | Content-Security-Policy, HSTS, no framing |
+| **Supply chain** | Python packages pinned with hashes, npm lockfile, weekly Dependabot updates, `pip-audit`, `npm audit` and `bandit` in CI |
+
+The headline filter is a pattern match, so a carefully worded one can get through. That's why the other layers don't
+rely on it: a model can only return a 1-5 rating, plain text and citations to articles that exist.
+
 ## Run locally (no AWS account needed)
 
 Backend (terminal 1):
@@ -98,7 +116,7 @@ Backend (terminal 1):
 ```powershell
 cd backend
 python -m venv ..\.venv
-..\.venv\Scripts\python -m pip install -r requirements.txt
+..\.venv\Scripts\python -m pip install -r requirements-dev.txt
 ..\.venv\Scripts\python -m pytest -q
 ..\.venv\Scripts\python -m evals.run_evals
 ..\.venv\Scripts\uvicorn app.main:app --reload --port 8080
@@ -133,18 +151,30 @@ npm run build
 cd ..\infra
 pip install -r requirements.txt
 npx aws-cdk@2 bootstrap
-npx aws-cdk@2 deploy -c alertEmail=you@example.com
+npx aws-cdk@2 deploy -c alertEmail=you@example.com -c adminEmail=you@example.com
 ```
 
-Outputs include `SiteUrl` (the dashboard) and `ApiDocsUrl`. Confirm the SNS subscription email to receive
+Deploy to **us-east-1**: AWS only accepts WAF rules for CloudFront there. Cognito emails `adminEmail` a temporary
+password. At first sign-in you choose a new one and scan a QR code with an authenticator app. To invite someone else:
+
+```powershell
+aws cognito-idp admin-create-user --user-pool-id <UserPoolId output> --username them@example.com --user-attributes Name=email,Value=them@example.com Name=email_verified,Value=true
+```
+
+Outputs include `SiteUrl` (the dashboard). Confirm the SNS subscription email to receive
 alerts. Settings such as `bedrockModelId`, `newsProvider` and `rescanSchedule` can be overridden with
 `-c key=value` (see `infra/cdk.json`). Tear down with `npx aws-cdk@2 destroy`. The reports bucket and an RDS
 snapshot are kept on purpose; delete them by hand if you don't need them.
 
+**Encrypting the last hop.** CloudFront reaches the load balancer over HTTP unless you own a domain, because AWS
+can't issue a certificate for a load balancer's own name. With a domain, request an ACM certificate for a name such as
+`origin.example.com`, deploy with `-c originDomainName=origin.example.com -c originCertificateArn=<arn>`, and
+point that name at the `LoadBalancerDns` output with a CNAME.
+
 **What it creates:** VPC (2 AZs, no NAT), RDS PostgreSQL 17 `db.t4g.micro` (isolated subnets, credentials in
 Secrets Manager), DynamoDB (TTL), S3 reports bucket, ECS cluster with the API service behind an ALB and the
-scheduled rescan task, CloudFront + S3 site (OAC), SNS topic, CloudWatch dashboard and alarm, least-privilege IAM.
-Expect roughly **$40–60/month** while running (ALB, RDS, Fargate), plus Bedrock usage.
+scheduled rescan task, CloudFront + S3 site (OAC), WAF web ACL, Cognito user pool, SNS topic, CloudWatch dashboard and alarm, least-privilege IAM.
+Expect roughly **$50–75/month** while running (ALB, RDS, Fargate, and about $10 for WAF), plus Bedrock usage.
 
 ## Configuration
 
@@ -162,7 +192,10 @@ SQLite), so tests and demos run offline.
 | POST | `/api/scan` | Run a portfolio scan now (no alerts) |
 | GET | `/api/reports`, `/api/reports/{id}`, `/api/reports/{id}/docx` | History, JSON, Word document |
 | GET | `/api/memory/search?q=&kind=` | Semantic search over past findings |
-| GET | `/api/equipment`, `/api/health` | Data and health |
+| GET | `/api/equipment`, `/api/status` | Data and configured providers |
+| GET | `/api/auth/login`, `/api/auth/callback`, `/api/auth/me` | Sign-in (public) |
+| POST | `/api/auth/logout` | Sign-out (public) |
+| GET | `/api/health` | Load balancer check (public) |
 
 ## Azure → AWS mapping
 
@@ -182,23 +215,36 @@ SQLite), so tests and demos run offline.
 ```
 backend/
   app/main.py            FastAPI: REST + WebSocket under /api
+  app/auth.py            Cognito sign-in and session cookie
+  app/safety.py          prompt-injection defences
+  app/ratelimit.py       per-user limits
   app/agents/            router, assistant (RAG), scheduler, political, reporting, LangGraph graph
   app/risk/matrix.py     scoring (pure functions)
   app/storage/           SQLAlchemy models (RDS), pgvector memory, DynamoDB sessions, S3 reports
-  app/jobs/              scheduled rescan + SNS notifier
+  app/jobs/              scheduled rescan + SNS notifier, database migration
   app/observability.py   JSON logging + CloudWatch EMF
   evals/                 router / political / LLM-judge evals
-  tests/                 25 tests: matrix, routing, API + WebSocket, memory, rescan
+  tests/                 74 tests: matrix, routing, API + WebSocket, auth, limits, injection, memory, rescan, database rights
 frontend/                Next.js 15 dashboard: overview + map, live agent chat, report history
 infra/                   AWS CDK (Python) stack
-.github/workflows/ci.yml tests (SQLite + Postgres/pgvector), evals, frontend build, cdk synth
+.github/workflows/ci.yml tests (SQLite + Postgres/pgvector), evals, frontend build, infra tests, image smoke test, security scans
+```
+
+### Updating dependencies
+
+Edit `requirements.in` or `requirements-dev.in`, then regenerate the pinned files (in `backend/`, and the same in `infra/`):
+
+```powershell
+pip install uv
+uv pip compile --universal --python-version 3.13 --generate-hashes requirements.in -o requirements.txt
+uv pip compile --universal --python-version 3.13 --generate-hashes -c requirements.txt requirements-dev.in -o requirements-dev.txt
 ```
 
 ## Known limitations
 
-* **No end-user authentication.** Anyone with the CloudFront URL can use the dashboard and trigger Bedrock
-  calls. Before sharing it beyond a demo, add Amazon Cognito (or CloudFront + Lambda@Edge auth) and an AWS WAF
-  rate-based rule.
+* Every signed-in user sees every report. There are no roles or per-project permissions.
+* Signing out clears the browser's cookie, but a copied token stays valid until it expires (4 hours at most).
+* Per-user limits are counted in memory, which is right for the single API task this deploys. Move them to DynamoDB before adding tasks.
 * GDELT is free but rate-limited (about 1 request per 5 s); the agent falls back to sample headlines when throttled.
   A commercial news API would slot in behind `NewsProvider`.
-* The ALB-to-CloudFront hop is HTTP inside AWS's network. Add an ACM certificate on the ALB for end-to-end TLS.
+* Without a domain, the CloudFront-to-ALB hop is HTTP (see "Encrypting the last hop").

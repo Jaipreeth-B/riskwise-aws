@@ -169,6 +169,11 @@ def init_db(engine: Engine, today: date | None = None, seed_path: Path = SEED_PA
     return factory
 
 
+def connect_db(engine: Engine) -> sessionmaker[Session]:
+    """Sessions on a database whose schema is managed elsewhere (app.jobs.migrate)."""
+    return sessionmaker(engine, expire_on_commit=False)
+
+
 def _seed(session: Session, today: date, seed_path: Path) -> None:
     """Seed rows store dates as offsets from today, so the demo data never goes stale."""
     for row in json.loads(seed_path.read_text(encoding="utf-8")):

@@ -17,9 +17,11 @@ from ..deps import Deps
 from ..llm import LLMClient, extract_json, safe_complete
 from ..risk.matrix import clamp_1_5, score
 from ..tools.news import Article
+from ..safety import UNTRUSTED_RULE, clean_articles, clean_output, untrusted_block
 from .state import RiskState, trace_event
 
-SYSTEM = """You are POLITICAL_RISK_AGENT, a geopolitical analyst for supply-chain procurement.
+SYSTEM = UNTRUSTED_RULE + """
+You are POLITICAL_RISK_AGENT, a geopolitical analyst for supply-chain procurement.
 Assess the likelihood that political, trade (tariffs, sanctions, export controls) or labor conditions
 in the given manufacturing country disrupt equipment delivery within the next 90 days.
 Use ONLY the numbered articles provided. If they show little risk, say so.
@@ -62,6 +64,10 @@ def _heuristic(country: str, articles: list[Article]) -> dict:
     return {"likelihood": likelihood, "drivers": drivers, "summary": text, "citations": cited[:4], "method": "heuristic"}
 
 
+def _as_list(value: object) -> list:
+    return value if isinstance(value, list) else []
+
+
 def _llm_assess(llm: LLMClient | None, country: dict, articles: list[Article], prior: dict | None = None) -> dict | None:
     if not articles or llm is None:
         return None
@@ -69,12 +75,12 @@ def _llm_assess(llm: LLMClient | None, country: dict, articles: list[Article], p
     prompt = (
         f"Manufacturing country: {country['country']}\n"
         f"Equipment sourced from there: {', '.join(country['equipment'])}\n\n"
-        f"Articles:\n{numbered}"
+        + untrusted_block("articles", numbered)
     )
     if prior:
         prompt += (
             f"\n\nPrevious assessment ({prior['meta'].get('as_of', 'earlier')}, context only, not evidence): "
-            f"likelihood {prior['meta'].get('likelihood')} - {prior['content'][:400]}"
+            f"likelihood {prior['meta'].get('likelihood')}\n" + untrusted_block("previous", prior["content"][:400])
         )
     data = extract_json(safe_complete(llm, SYSTEM, prompt, max_tokens=500, temperature=0.1))
     if not data or "likelihood" not in data:
@@ -83,11 +89,11 @@ def _llm_assess(llm: LLMClient | None, country: dict, articles: list[Article], p
         likelihood = clamp_1_5(int(data["likelihood"]))
     except (TypeError, ValueError):
         return None
-    cites = [int(c) for c in data.get("citations", []) if str(c).isdigit() and 1 <= int(c) <= len(articles)]
+    cites = [int(c) for c in _as_list(data.get("citations")) if str(c).isdigit() and 1 <= int(c) <= len(articles)]
     return {
         "likelihood": likelihood,
-        "drivers": [str(d) for d in data.get("drivers", [])][:5],
-        "summary": str(data.get("summary", "")).strip(),
+        "drivers": [d for d in (clean_output(d, 60) for d in _as_list(data.get("drivers"))) if d][:5],
+        "summary": clean_output(data.get("summary", ""), 800),
         "citations": cites,
         "method": "llm",
     }
@@ -115,7 +121,7 @@ def make_political(deps: Deps):
         assessments = []
 
         for c in countries:
-            articles = deps.news.search(c["country"])
+            articles = clean_articles(deps.news.search(c["country"]))
             prior = deps.memory.latest("country_assessment", country=c["country"]) if deps.memory else None
             result = assess_country(deps.llm, c, articles, prior)
             if deps.memory and articles:

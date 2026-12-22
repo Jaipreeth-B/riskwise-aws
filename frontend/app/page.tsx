@@ -39,8 +39,12 @@ export default function Dashboard() {
           ? `${res.escalations.length} item(s) escalated: ${res.escalations.map((e) => `${e.id} → ${e.to}`).join(", ")}`
           : "Scan complete. No new escalations since the previous scan.",
       );
-    } catch {
-      setMessage("The scan failed. Check that the API is running.");
+    } catch (e) {
+      setMessage(
+        (e as { status?: number }).status === 429
+          ? "You've reached the hourly scan limit. Please try again later."
+          : "The scan failed. Check that the API is running.",
+      );
     } finally {
       setScanning(false);
     }

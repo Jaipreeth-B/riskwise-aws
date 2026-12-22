@@ -18,9 +18,11 @@ from ..llm import safe_complete
 from ..reports.docx_builder import build_docx
 from ..risk.matrix import format_probability, level_for, score
 from ..storage.db import ReportRecord, RiskResult
+from ..safety import UNTRUSTED_RULE, clean_output, markdown_escape, untrusted_block
 from .state import RiskState, trace_event
 
-SUMMARY_SYSTEM = """You are REPORTING_AGENT. Write a 3-5 sentence executive summary of a supply-chain risk
+SUMMARY_SYSTEM = UNTRUSTED_RULE + """
+You are REPORTING_AGENT. Write a 3-5 sentence executive summary of a supply-chain risk
 assessment for procurement leadership, using ONLY the facts in the JSON digest. Lead with the most severe risks.
 When you use a political finding, cite its sources as [n] using the given citation ids. Do not invent numbers,
 dates, sources or recommendations. Plain prose, no headings or bullet points."""
@@ -84,6 +86,12 @@ def build_actions(items: list[dict], countries: list[dict]) -> list[str]:
     return actions[:6]
 
 
+def _keep_known_citations(text: str, citations: list[dict]) -> str:
+    """Drop [n] markers that don't point at a real source."""
+    known = {str(c["id"]) for c in citations}
+    return CITATION_MARK.sub(lambda m: m.group(0) if m.group(0).strip(" []") in known else "", text)
+
+
 def _template_summary(items: list[dict], countries: list[dict], scope: str) -> str:
     if not items:
         return f"No equipment records were found for {scope}."
@@ -138,7 +146,7 @@ def _to_markdown(report: dict) -> str:
             "",
         ]
     if report["citations"]:
-        lines += ["### Sources", *[f"{c['id']}. [{c['title']}]({c['url']}) · {c['source']} {c['published']}".rstrip() for c in report["citations"]], ""]
+        lines += ["### Sources", *[f"{c['id']}. [{markdown_escape(c['title'])}]({c['url']}) · {c['source']} {c['published']}".rstrip() for c in report["citations"]], ""]
     lines.append(f"📄 [Download the Word report](/api/reports/{report['report_id']}/docx)")
     return "\n".join(lines)
 
@@ -165,7 +173,8 @@ def make_reporting(deps: Deps):
             "countries": [{k: c[k] for k in ("country", "level", "score", "drivers", "summary", "citation_ids")} for c in countries],
             "citations": [{"id": c["id"], "title": c["title"]} for c in citations],
         }
-        summary = safe_complete(deps.llm, SUMMARY_SYSTEM, json.dumps(digest, indent=1), max_tokens=400, temperature=0.2)
+        summary = safe_complete(deps.llm, SUMMARY_SYSTEM, untrusted_block("digest", json.dumps(digest, indent=1)), max_tokens=400, temperature=0.2)
+        summary = _keep_known_citations(clean_output(summary, 1500), citations) if summary else None
         summary_source = "llm" if summary else "template"
         summary = summary or _template_summary(items, countries, scope)
 

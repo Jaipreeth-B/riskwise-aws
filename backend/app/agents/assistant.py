@@ -14,9 +14,11 @@ from sqlalchemy import select
 from ..deps import Deps
 from ..llm import safe_complete
 from ..storage.db import Equipment
+from ..safety import UNTRUSTED_RULE, untrusted_block
 from .state import RiskState, trace_event
 
-SYSTEM = """You are ASSISTANT_AGENT in RiskWise, a supply-chain risk assistant for equipment expeditors.
+SYSTEM = UNTRUSTED_RULE + """
+You are ASSISTANT_AGENT in RiskWise, a supply-chain risk assistant for equipment expeditors.
 You can route users to three capabilities:
   - schedule risk: delivery variances and delay probability per equipment item
   - political & trade risk: tariffs, sanctions, labor and geopolitical risk per manufacturing country, with cited news
@@ -59,7 +61,7 @@ def make_assistant(deps: Deps):
 
         history = "\n".join(f"{m['role']}: {m['content'][:500]}" for m in state.get("history", [])[-6:])
         prompt = (
-            f"Known projects:\n{project_lines}\n\nMEMORY:\n{memory_lines or '(none relevant)'}\n\n"
+            f"Known projects:\n{project_lines}\n\nMEMORY:\n{untrusted_block('memory', memory_lines or '(none relevant)')}\n\n"
             f"Conversation so far:\n{history}\n\nuser: {query}"
         )
         answer = safe_complete(deps.llm, SYSTEM, prompt, max_tokens=600, temperature=0.3)

@@ -3,7 +3,11 @@
 All routes live under /api so CloudFront can send /api/* to the load balancer
 and everything else to the static Next.js site in S3.
 
-    GET  /api/health
+Everything except /api/health and /api/auth/* needs a signed-in user (see auth.py).
+
+    GET  /api/health               for the load balancer
+    GET  /api/status               which providers are configured
+    GET  /api/auth/login|callback|me, POST /api/auth/logout
     GET  /api/equipment?project_id=PRJ-1001
     POST /api/chat                 {"message": "...", "session_id": "optional"}
     WS   /api/ws/chat              send {"message", "session_id"}; receive agent_start / agent_update / final events
@@ -18,23 +22,26 @@ and everything else to the static Next.js site in S3.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import time
 import uuid
 from contextlib import asynccontextmanager
 
-from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from starlette.concurrency import run_in_threadpool
 
 from .agents.graph import AGENT_NODES, build_graph, initial_state
+from .auth import AuthError, User, auth_router, current_user, make_auth, origin_allowed
 from .config import Settings
 from .deps import Deps, build_deps
 from .jobs.rescan import latest_full_report, run_rescan
 from .observability import configure_logging, record_run
+from .ratelimit import RateLimiter
 from .storage.db import Equipment, ReportRecord
 from .storage.reports import DOCX_MIME
 from .storage.sessions import make_session_store
@@ -67,6 +74,20 @@ def _response(session_id: str, final: dict) -> dict:
     }
 
 
+def _enforce(limiter: RateLimiter, user: User) -> None:
+    if wait := limiter.check(user.id):
+        raise HTTPException(status_code=429, detail=_busy(wait), headers={"Retry-After": str(math.ceil(wait))})
+
+
+def _busy(wait: float) -> str:
+    return f"You've reached the request limit. Try again in {math.ceil(wait)} seconds."
+
+
+def _history_key(user: User, session_id: str) -> str:
+    """Chat history is stored per user, so knowing someone's session id reveals nothing."""
+    return f"{user.id}:{session_id}"
+
+
 def _check_report_id(report_id: str) -> None:
     if not REPORT_ID_RE.match(report_id):
         raise HTTPException(status_code=400, detail="invalid report id")
@@ -75,6 +96,8 @@ def _check_report_id(report_id: str) -> None:
 def create_app(settings: Settings | None = None, deps: Deps | None = None) -> FastAPI:
     settings = settings or Settings()
     configure_logging(settings)
+    chat_limit = RateLimiter((settings.chat_per_minute, 60), (settings.chat_per_day, 86_400))
+    scan_limit = RateLimiter((settings.scans_per_hour, 3_600))
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -83,10 +106,30 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
         app.state.sessions = make_session_store(settings)
         yield
 
-    app = FastAPI(title="RiskWise on AWS", version="1.0.0", lifespan=lifespan, docs_url="/api/docs", openapi_url="/api/openapi.json")
-    origins = [o.strip() for o in settings.cors_origins.split(",") if o.strip()]
-    if origins:
-        app.add_middleware(CORSMiddleware, allow_origins=origins, allow_methods=["*"], allow_headers=["*"])
+    app = FastAPI(
+        title="RiskWise on AWS",
+        version="1.0.0",
+        lifespan=lifespan,
+        docs_url="/api/docs" if settings.api_docs else None,
+        redoc_url=None,
+        openapi_url="/api/openapi.json" if settings.api_docs else None,
+    )
+    app.state.auth = make_auth(settings)
+
+    @app.middleware("http")
+    async def reject_cross_site_writes(request: Request, call_next):
+        if request.method not in ("GET", "HEAD", "OPTIONS") and not origin_allowed(request, settings):
+            return JSONResponse({"detail": "cross-site request rejected"}, status_code=403)
+        return await call_next(request)
+
+    if settings.allowed_cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=settings.allowed_cors_origins,
+            allow_methods=["GET", "POST"],
+            allow_headers=["Content-Type"],
+            allow_credentials=True,
+        )
 
     @app.middleware("http")
     async def access_log(request: Request, call_next):
@@ -109,11 +152,16 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
             )
         return response
 
-    api = APIRouter(prefix="/api")
-
-    @api.get("/health")
+    @app.get("/api/health")
     def health() -> dict:
-        return {"status": "ok", "llm": settings.llm_provider, "news": settings.news_provider, "embeddings": settings.embeddings_provider}
+        return {"status": "ok"}
+
+    # Every route on this router needs a session, so a new one can't be left open by accident.
+    api = APIRouter(prefix="/api", dependencies=[Depends(current_user)])
+
+    @api.get("/status")
+    def status() -> dict:
+        return {"llm": settings.llm_provider, "news": settings.news_provider, "embeddings": settings.embeddings_provider}
 
     @api.get("/equipment")
     def equipment(request: Request, project_id: str | None = None) -> list[dict]:
@@ -124,32 +172,57 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
             return [e.to_dict() for e in s.scalars(stmt)]
 
     @api.post("/chat", response_model=ChatResponse)
-    def chat(body: ChatRequest, request: Request) -> dict:
+    def chat(body: ChatRequest, request: Request, user: User = Depends(current_user)) -> dict:
+        _enforce(chat_limit, user)
         # A sync endpoint, so FastAPI runs it in a worker thread (the graph and boto3 are blocking).
         state = request.app.state
         session_id = body.session_id or uuid.uuid4().hex
-        history = state.sessions.history(session_id)
+        key = _history_key(user, session_id)
+        history = state.sessions.history(key)
         started = time.perf_counter()
         final = state.graph.invoke(initial_state(session_id, body.message, history))
         record_run(settings, final, channel="rest", total_ms=(time.perf_counter() - started) * 1000)
-        state.sessions.append(session_id, "user", body.message)
-        state.sessions.append(session_id, "assistant", final.get("answer", ""))
+        state.sessions.append(key, "user", body.message)
+        state.sessions.append(key, "assistant", final.get("answer", ""))
         return _response(session_id, final)
 
-    @api.websocket("/ws/chat")
+    # Registered on the app, not on `api`: that router's dependency reads an HTTP request.
+    @app.websocket("/api/ws/chat")
     async def ws_chat(ws: WebSocket) -> None:
-        await ws.accept()
         state = ws.app.state
+        if not origin_allowed(ws, settings):
+            await ws.close(code=1008)
+            return
+        try:
+            user = await run_in_threadpool(state.auth.user, ws)
+        except AuthError:
+            await ws.close(code=1008)  # closing before accept() refuses the handshake with a 403
+            return
+        await ws.accept()
         try:
             while True:
-                payload = await ws.receive_json()
+                try:
+                    payload = await ws.receive_json()
+                except ValueError:
+                    payload = None
+                if user.expired:
+                    await ws.close(code=1008)
+                    return
+                if not isinstance(payload, dict):
+                    await ws.send_json({"type": "error", "detail": "expected a JSON object"})
+                    continue
                 message = str(payload.get("message", "")).strip()[:4000]
                 session_id = str(payload.get("session_id") or uuid.uuid4().hex)[:64]
                 if not message:
                     await ws.send_json({"type": "error", "detail": "message is required"})
                     continue
 
-                history = await run_in_threadpool(state.sessions.history, session_id)
+                if wait := chat_limit.check(user.id):
+                    await ws.send_json({"type": "error", "detail": _busy(wait)})
+                    continue
+
+                key = _history_key(user, session_id)
+                history = await run_in_threadpool(state.sessions.history, key)
                 final: dict = initial_state(session_id, message, history)
                 started = time.perf_counter()
                 try:
@@ -172,8 +245,8 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
                     continue
 
                 record_run(settings, final, channel="ws", total_ms=(time.perf_counter() - started) * 1000)
-                await run_in_threadpool(state.sessions.append, session_id, "user", message)
-                await run_in_threadpool(state.sessions.append, session_id, "assistant", final.get("answer", ""))
+                await run_in_threadpool(state.sessions.append, key, "user", message)
+                await run_in_threadpool(state.sessions.append, key, "assistant", final.get("answer", ""))
                 await ws.send_json({"type": "final", **_response(session_id, final)})
         except WebSocketDisconnect:
             return
@@ -186,7 +259,8 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
         return report
 
     @api.post("/scan")
-    def scan(request: Request) -> dict:
+    def scan(request: Request, user: User = Depends(current_user)) -> dict:
+        _enforce(scan_limit, user)
         state = request.app.state
         # Manual scans don't page anyone. Alerts come from the scheduled job only.
         result = run_rescan(state.deps, state.graph, notifier=None, settings=settings)
@@ -229,6 +303,7 @@ def create_app(settings: Settings | None = None, deps: Deps | None = None) -> Fa
         memory = request.app.state.deps.memory
         return memory.search(q, k=k, kind=kind) if memory else []
 
+    app.include_router(auth_router)
     app.include_router(api)
     return app
 

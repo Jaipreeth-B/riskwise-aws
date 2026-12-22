@@ -30,7 +30,7 @@ def test_session_history_is_kept(deps):
     with client(deps) as c:
         sid = c.post("/api/chat", json={"message": "hello"}).json()["session_id"]
         c.post("/api/chat", json={"message": "hello again", "session_id": sid})
-        assert len(c.app.state.sessions.history(sid)) == 4
+        assert len(c.app.state.sessions.history(f"local:{sid}")) == 4
 
 
 def test_websocket_streams_agent_start_and_updates(deps):

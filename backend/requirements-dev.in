@@ -1,0 +1,3 @@
+# Test and scan tools: everything in requirements.txt plus these.
+-r requirements.in
+pytest>=8
